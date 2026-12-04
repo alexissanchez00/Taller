@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Simulador Relativista de Agujero Negro — Hora 1</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body, html { width: 100%; height: 100%; overflow: hidden; background: #000; font-family: system-ui, sans-serif; }
+    canvas { display: block; width: 100vw; height: 100vh; cursor: grab; }
+    canvas:active { cursor: grabbing; }
+    #hud {
+      position: fixed; top: 16px; left: 16px; color: #e2e8f0;
+      background: rgba(10, 12, 18, 0.72); backdrop-filter: blur(8px);
+      border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 10px;
+      padding: 12px 16px; font-size: 13px; pointer-events: none; user-select: none;
+    }
+    #hud h1 { font-size: 15px; margin-bottom: 4px; color: #38bdf8; }
+    #hud p { color: #94a3b8; line-height: 1.4; }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <h1>Lente Gravitacional — Métrica de Schwarzschild</h1>
+    <p>Arrastra para orbitar • Rueda para acercar/alejar • Tecla [G] cuadrícula celeste</p>
+  </div>
+  <canvas id="glcanvas"></canvas>
+
+  <script>
+    const canvas = document.getElementById("glcanvas");
+    const gl = canvas.getContext("webgl2");
+    if (!gl) { alert("Tu navegador no soporta WebGL2"); }
+
+    // Vertex Shader: cubre toda la pantalla con dos triángulos
+    const vsSource = `#version 300 es
+    in vec2 a_position;
+    void main() {
+      gl_Position = vec4(a_position, 0.0, 1.0);
+    }`;
+
+    // Fragment Shader: Ray-tracing geodésico relativista
+    const fsSource = `#version 300 es
+    precision highp float;
+
+    uniform vec2 u_resolution;
+    uniform vec3 u_camPos;
+    uniform mat3 u_camMat;
+    uniform float u_rs;       // Radio de Schwarzschild
+    uniform float u_showGrid; // Mostrar cuadrícula celeste
+
+    out vec4 fragColor;
+
+    // Hash 3D rápido para generar estrellas procedurales sin texturas externas
+    vec3 hash33(vec3 p) {
+      p = fract(p * vec3(443.897, 441.423, 437.195));
+      p += dot(p, p.yxz + 19.19);
+      return fract((p.xxy + p.yxx) * p.zyx);
+    }
+
+    // Cielo estrellado + nebulosa tenue + cuadrícula opcional
+    vec3 sampleSky(vec3 dir) {
+      vec3 col = vec3(0.005, 0.007, 0.015); // Fondo espacial profundo
+
+      // Bandas sutiles tipo Vía Láctea
+      float gal = exp(-pow(abs(dir.y + 0.25 * dir.x), 2.0) * 8.0);
+      col += vec3(0.03, 0.04, 0.08) * gal;
+
+      // Capa de estrellas en rejilla cúbica proyectada
+      vec3 p = dir * 180.0;
+      vec3 id = floor(p);
+      vec3 f = fract(p) - 0.5;
+      vec3 rnd = hash33(id);
+
+      if (rnd.x > 0.94) {
+        float dist = length(f - (rnd - 0.5) * 0.6);
+        float star = smoothstep(0.18, 0.0, dist);
+        // Temperatura de color de la estrella (azul -> blanco -> naranja)
+        vec3 starCol = mix(vec3(1.0, 0.72, 0.45), vec3(0.7, 0.85, 1.0), rnd.y);
+        col += starCol * star * (1.2 + 2.5 * rnd.z);
+      }
+
+      // Cuadrícula de coordenadas esféricas (para ver la distorsión del espacio)
+      if (u_showGrid > 0.5) {
+        float theta = acos(clamp(dir.y, -1.0, 1.0));
+        float phi = atan(dir.z, dir.x);
+        float gTheta = smoothstep(0.025, 0.0, abs(fract(theta * 6.0 / 3.14159265) - 0.5));
+        float gPhi   = smoothstep(0.025, 0.0, abs(fract(phi * 12.0 / 6.2831853) - 0.5));
+        float grid = max(gTheta, gPhi);
+        col = mix(col, vec3(0.15, 0.55, 0.85), grid * 0.45);
+      }
+
+      return col;
+    }
+
+    void main() {
+      // Coordenadas normalizadas de pantalla (-1 a 1) corregidas por aspecto
+      vec2 uv = (gl_FragCoord.xy - 0.5 * u_resolution) / u_resolution.y;
+
+      // Dirección inicial del rayo en espacio mundo (FOV ~ 55 grados)
+      vec3 rayDir = normalize(u_camMat * normalize(vec3(uv, 1.15)));
+      vec3 rayPos = u_camPos;
+
+      // Momento angular específico conservado del fotón: L = |r x v|
+      vec3 hVec = cross(rayPos, rayDir);
+      float h2 = dot(hVec, hVec);
+
+      bool captured = false;
+      const int MAX_STEPS = 260;
+
+      // Integración geodésica relativista (RK2 - Punto medio)
+      for (int i = 0; i < MAX_STEPS; i++) {
+        float r = length(rayPos);
+
+        // Si cruza el horizonte de sucesos (r <= Rs), el fotón queda atrapado
+        if (r <= u_rs) {
+          captured = true;
+          break;
+        }
+
+        // Si ya se alejó lo suficiente y va hacia afuera, escapa al infinito
+        if (r > 35.0 && dot(rayPos, rayDir) > 0.0) {
+          break;
+        }
+
+        // Paso adaptativo: pequeño cerca del agujero negro, grande lejos
+        float dt = clamp(0.06 * r, 0.03, 0.8);
+
+        // Aceleración geodésica nula en Schwarzschild: a = -1.5 * Rs * h^2 * r_vec / r^5
+        float r2 = r * r;
+        float r5 = r2 * r2 * r;
+        vec3 a1 = -1.5 * u_rs * h2 * rayPos / r5;
+
+        // Punto medio (RK2) para alta precisión sin perder órbitas de fotones
+        vec3 midPos = rayPos + rayDir * (0.5 * dt);
+        vec3 midDir = normalize(rayDir + a1 * (0.5 * dt));
+        float rMid = length(midPos);
+        if (rMid <= u_rs) { captured = true; break; }
+        float rMid2 = rMid * rMid;
+        vec3 a2 = -1.5 * u_rs * h2 * midPos / (rMid2 * rMid2 * rMid);
+
+        rayPos += midDir * dt;
+        rayDir = normalize(rayDir + a2 * dt);
+      }
+
+      vec3 color = captured ? vec3(0.0) : sampleSky(rayDir);
+
+      // Corrección gamma suave
+      color = pow(color, vec3(0.9));
+      fragColor = vec4(color, 1.0);
+    }`;
+
+    function createShader(gl, type, source) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        console.error(gl.getShaderInfoLog(shader));
+        gl.deleteShader(shader);
+        return null;
+      }
+      return shader;
+    }
+
+    const program = gl.createProgram();
+    gl.attachShader(program, createShader(gl, gl.VERTEX_SHADER, vsSource));
+    gl.attachShader(program, createShader(gl, gl.FRAGMENT_SHADER, fsSource));
+    gl.linkProgram(program);
+    gl.useProgram(program);
+
+    const posLoc = gl.getAttribLocation(program, "a_position");
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+      -1, -1,  1, -1, -1,  1,
+      -1,  1,  1, -1,  1,  1
+    ]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(posLoc);
+    gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+
+    const uResLoc  = gl.getUniformLocation(program, "u_resolution");
+    const uCamPos  = gl.getUniformLocation(program, "u_camPos");
+    const uCamMat  = gl.getUniformLocation(program, "u_camMat");
+    const uRsLoc   = gl.getUniformLocation(program, "u_rs");
+    const uGridLoc = gl.getUniformLocation(program, "u_showGrid");
+
+    // Estado de cámara orbital
+    let yaw = 0.4;
+    let pitch = 0.18;
+    let distance = 12.0;
+    let showGrid = 1.0;
+    let isDragging = false;
+    let lastX = 0, lastY = 0;
+
+    canvas.addEventListener("mousedown", (e) => { isDragging = true; lastX = e.clientX; lastY = e.clientY; });
+    window.addEventListener("mouseup", () => { isDragging = false; });
+    window.addEventListener("mousemove", (e) => {
+      if (!isDragging) return;
+      yaw   -= (e.clientX - lastX) * 0.006;
+      pitch += (e.clientY - lastY) * 0.006;
+      pitch = Math.max(-1.5, Math.min(1.5, pitch));
+      lastX = e.clientX; lastY = e.clientY;
+    });
+    canvas.addEventListener("wheel", (e) => {
+      distance += e.deltaY * 0.01;
+      distance = Math.max(2.6, Math.min(28.0, distance));
+    }, { passive: true });
+    window.addEventListener("keydown", (e) => {
+      if (e.key.toLowerCase() === "g") showGrid = showGrid > 0.5 ? 0.0 : 1.0;
+    });
+
+    function resize() {
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight;
+      gl.viewport(0, 0, canvas.width, canvas.height);
+    }
+    window.addEventListener("resize", resize);
+    resize();
+
+    function render() {
+      // Posición cartesiana de cámara desde coordenadas esféricas
+      const cx = distance * Math.cos(pitch) * Math.sin(yaw);
+      const cy = distance * Math.sin(pitch);
+      const cz = distance * Math.cos(pitch) * Math.cos(yaw);
+
+      // Matriz LookAt hacia el origen (0,0,0)
+      const forward = normalize([-cx, -cy, -cz]);
+      const right   = normalize(cross(forward, [0, 1, 0]));
+      const up      = cross(right, forward);
+
+      gl.uniform2f(uResLoc, canvas.width, canvas.height);
+      gl.uniform3f(uCamPos, cx, cy, cz);
+      gl.uniformMatrix3fv(uCamMat, false, [
+        right[0],   right[1],   right[2],
+        up[0],      up[1],      up[2],
+        forward[0], forward[1], forward[2]
+      ]);
+      gl.uniform1f(uRsLoc, 1.0);
+      gl.uniform1f(uGridLoc, showGrid);
+
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      requestAnimationFrame(render);
+    }
+
+    function normalize(v) {
+      const l = Math.hypot(v[0], v[1], v[2]);
+      return [v[0]/l, v[1]/l, v[2]/l];
+    }
+    function cross(a, b) {
+      return [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]];
+    }
+
+    render();
+  </script>
+</body>
+</html>
